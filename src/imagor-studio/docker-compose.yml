@@ -1,0 +1,126 @@
+# ============================================================
+# Imagor Studio 1.2.5 (#882, wave106 draft, Worker B)
+# - Upstream image shumc/imagor-studio:1.2.5 (Hub tag API,
+#   re-measured by the scout 2026-12-17: amd64 178,538,643 B /
+#   arm64 170,848,609 B, pushed 2026-11-22; per-arch digests
+#   amd64 sha256:66f451bf1691... / arm64 sha256:8fc4539a465e...;
+#   manifest digest sha256:b21e5ab675cb...). AGPL-3.0 (LICENSE
+#   raw checked, 32,387 B, saved as upstream-882-LICENSE.txt).
+# - Single container, one published port: the gallery + layered
+#   editor web UI (8000 inside the container) at
+#   http://<NAS>:19494/. Go server + web UI, libvips image
+#   processing built into the binary. No external imagor server
+#   is needed (the imagor processing library is compiled in).
+# - Data layout (upstream Dockerfile + server source, main
+#   branch at 2026-11-23, commit 58f4d15 — one day newer than
+#   the 1.2.5 image push; tag-level confirmation is Worker A's
+#   job, see packaging-882.md):
+#   WORKDIR /app, EXPOSE 8000, ENTRYPOINT
+#   ["/usr/local/bin/docker-entrypoint.sh"], CMD
+#   ["/usr/local/bin/imagor-studio"]. apt installs curl gosu
+#   passwd procps (so curl IS available for the healthcheck;
+#   wget is unconfirmed and unused). ENV PORT=8000,
+#   PUID=65534, PGID=65534, XDG_CACHE_HOME=/tmp,
+#   LD_PRELOAD=/usr/local/lib/libjemalloc.so.
+#   Two upstream paths hold state: /app/data (SQLite database)
+#   and /app/gallery (the image library, default
+#   --file-storage-base-dir). This package binds both from ONE
+#   appdata root (/Volume1/DockerAppData/__APP_ID__/{data,
+#   gallery}). Binding data alone would keep the database but
+#   lose the whole image library on container recreation.
+# - DATABASE_URL IS LOAD-BEARING (verified from source):
+#   config.Load defaults --database-url to
+#   "sqlite:./imagor-studio.db", i.e. relative to WORKDIR /app,
+#   which is NOT a volume. Without an explicit DATABASE_URL the
+#   database would land in /app and be lost on recreation. The
+#   docs' canonical form is sqlite:///app/data/imagor-studio.db
+#   (docs/docs/getting-started/quick-start.md), and this package
+#   sets exactly that. The boot check must prove the .db file
+#   appears under /app/data, not /app.
+# - Non-root: the upstream entrypoint UNCONDITIONALLY runs
+#   groupadd / useradd / chown -R /app/data and then
+#   `exec gosu "$PUID:$PGID" "$@"` (docker-entrypoint.sh,
+#   raw main). There is NO non-root branch (unlike Nexmark
+#   #757, whose entrypoint execs directly when id -u != 0).
+#   With user: 1000:1000 the entrypoint dies at groupadd
+#   (set -e, not root). This package therefore BYPASSES the
+#   upstream entrypoint entirely: compose entrypoint is a
+#   /bin/sh wrapper that mkdirs the two bind paths and execs
+#   /usr/local/bin/imagor-studio directly (the stock CMD, no
+#   arguments). PUID/PGID are NOT set: nothing in the bypassed
+#   path reads them (the binary reads PORT, DATABASE_URL,
+#   FILE_STORAGE_BASE_DIR, JWT_SECRET via ff env vars), so
+#   setting them would be misleading. The TOS installer chowns
+#   the appdata binds to the app user before first start, so
+#   /app/data and /app/gallery are writable by uid 1000.
+#   The binary self-migrates the SQLite schema on start
+#   (bootstrap runMigrationsIfNeeded), so the separate
+#   imagor-studio-migrate binary is not needed.
+# - Auth (README + server source, main branch): NO
+#   pre-configured admin user. On first launch the app takes
+#   you to the admin setup page (/admin-setup, SPA route;
+#   POST /api/auth/register-admin) where you create the admin
+#   account. JWT secret: if JWT_SECRET is unset, bootstrap
+#   generates a random secret and stores it encrypted in the
+#   registry (database) — there is NO fixed default secret.
+#   Google login is an optional auth provider that stays off
+#   unless the operator configures it.
+# - Healthcheck: GET /health is public and unauthenticated
+#   (server.go: mux.HandleFunc("/health", ...), returns
+#   {"status":"ok"}; 503 {"status":"syncing"} while the space
+#   config store is syncing). GET / serves the SPA shell (200);
+#   the first-launch redirect to /admin-setup is client-side.
+#   Probe is curl (present in the image per the Dockerfile apt
+#   line). Proxy variables are unset so they cannot divert the
+#   probe. start_period 30s: first start runs SQLite migrations
+#   and libvips init, which may take a while.
+# - Telemetry / update check (source grep, main branch):
+#   NO telemetry, analytics, PostHog, Sentry or update-check
+#   code in server/*.go; web/src external URLs are only docs
+#   links (docs.imagor.net, docs.studio.imagor.net), cloud
+#   offering hostnames (*.imagor.app, app.imagor.net — not
+#   contacted in self-hosted mode) and user-config placeholders
+#   (S3 endpoint, CORS origins). Image processing runs locally
+#   with libvips. S3 storage is optional operator configuration
+#   only. Tag 1.2.5 confirmation is still open (Worker A).
+# - No secrets are set in environment on purpose: no password,
+#   no token, no webhook URL. TZ + PORT + DATABASE_URL +
+#   FILE_STORAGE_BASE_DIR only.
+# - No docker.sock is mounted.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: shumc/imagor-studio:1.2.5
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - PORT=8000
+      - DATABASE_URL=sqlite:///app/data/imagor-studio.db
+      - FILE_STORAGE_BASE_DIR=/app/gallery
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+      - /Volume1/DockerAppData/__APP_ID__/gallery:/app/gallery
+    ports:
+      - "19494:8000"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/data /app/gallery
+        exec /usr/local/bin/imagor-studio
+    healthcheck:
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsS --max-time 5 http://127.0.0.1:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19494
+    protocol: http
